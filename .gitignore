@@ -1,0 +1,16 @@
+bin/
+obj/
+dist/
+publish/
+portable/
+artifacts/
+
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+selftest.log
+*.tmp
+*.pdb

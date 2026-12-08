@@ -1,0 +1,124 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Portable ZIP & Setup EXE (win-x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -match '^v(.+)$') {
+            $version = $Matches[1]
+          } else {
+            [xml]$proj = Get-Content "MaxsunLight.csproj"
+            $version = $proj.Project.PropertyGroup.Version | Select-Object -First 1
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $version = "2.0.0"
+          }
+          Write-Host "Resolved version: $version"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish self-contained single-file binary
+        shell: pwsh
+        run: |
+          dotnet publish MaxsunLight.csproj -c Release -r win-x64 `
+            --self-contained true `
+            -p:Version=${{ steps.ver.outputs.version }} `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=None `
+            -p:DebugSymbols=false `
+            -o publish
+          if (!(Test-Path "publish\MaxsunLight.exe") -or !(Test-Path "publish\MsIo64_ENE.dll")) {
+            throw "Publish output missing MaxsunLight.exe or MsIo64_ENE.dll"
+          }
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path "portable\MaxsunLight", "artifacts" | Out-Null
+          Copy-Item "publish\MaxsunLight.exe", "publish\MsIo64_ENE.dll", "README.md", "LICENSE" -Destination "portable\MaxsunLight\" -Force
+          $zipPath = "artifacts\MaxsunLight-Portable-v$ver-win-x64.zip"
+          Compress-Archive -Path "portable\MaxsunLight\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+      - name: Build Setup Installer EXE (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DMyAppVersion=$ver" "/DPublishDir=..\publish" "installer\MaxsunLight.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+          $exePath = "artifacts\MaxsunLight-Setup-v$ver-win-x64.exe"
+          if (!(Test-Path $exePath)) {
+            throw "Setup installer not found: $exePath"
+          }
+          Get-ChildItem "artifacts\*" | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Set-Content -Path "artifacts\SHA256SUMS.txt" -Encoding UTF8
+          Get-ChildItem "artifacts" | Format-Table Name, Length -AutoSize
+
+      - name: Upload Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaxsunLight-Portable-win-x64
+          path: artifacts/MaxsunLight-Portable-*-win-x64.zip
+          if-no-files-found: error
+
+      - name: Upload Setup Installer EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaxsunLight-Setup-win-x64
+          path: artifacts/MaxsunLight-Setup-*-win-x64.exe
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MaxsunLight v${{ steps.ver.outputs.version }}
+          generate_release_notes: true
+          body: |
+            ## MaxsunLight v${{ steps.ver.outputs.version }}
+
+            自包含 `.NET 8` 构建（无需单独安装 .NET 运行库）：
+
+            - **`MaxsunLight-Setup-v${{ steps.ver.outputs.version }}-win-x64.exe`**：Setup 安装向导版（支持桌面快捷方式、开机静默启动到系统托盘及标准卸载）
+            - **`MaxsunLight-Portable-v${{ steps.ver.outputs.version }}-win-x64.zip`**：Portable 绿色免安装便携版（解压即用）
+          files: |
+            artifacts/MaxsunLight-Portable-*-win-x64.zip
+            artifacts/MaxsunLight-Setup-*-win-x64.exe
+            artifacts/SHA256SUMS.txt
